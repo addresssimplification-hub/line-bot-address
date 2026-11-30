@@ -26,7 +26,7 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip()
 line_bot_api = LineBotApi(LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
-BOT_VERSION = "v4.1.0-shadow"
+BOT_VERSION = "v4.3.0-shadow"
 GROUP_ID = "C68622c8e7215bffc165b1f657c148b4e"
 
 
@@ -1037,16 +1037,13 @@ def parse_booking_type(text):
 
 
 def parse_vehicle_info(text):
-    """七座車型，不與乘客人數混用。"""
+    """只解析車型；是否加價由後續規則決定。"""
     t = normalize_text(text)
-    m = re.search(
-        r"(?:七人座|七座|7人座|7座)\s*(?:➕|\+|加)?\s*(\d{2,5})?",
-        t
-    )
-    if not m:
-        return ""
-    extra = m.group(1)
-    return f"七座+{extra}" if extra else "七座"
+    if re.search(r"(?:九人座|九座|9人座|9座)", t):
+        return "9座"
+    if re.search(r"(?:七人座|七座|7人座|7座)", t):
+        return "7座"
+    return ""
 
 
 def is_phone_only(value):
@@ -1451,10 +1448,13 @@ def parse_addresses(text):
     return pickups, dropoffs
 
 def is_airport_booking(text, service, pickups, dropoffs):
-    if service in ("接機", "送機"):
-        return True
-    combined = "\n".join(pickups + dropoffs) + "\n" + text
-    return bool(re.search(r"(桃園(?:國際)?機場|桃機|第一航廈|第二航廈|\bT1\b|\bT2\b|機場)", combined, re.I))
+    """機場單只看解析完成的上下車地址。"""
+    combined = "\n".join((pickups or []) + (dropoffs or []))
+    return bool(re.search(
+        r"(桃園(?:國際)?機場|桃機|松山機場|第一航廈|第二航廈|\bT1\b|\bT2\b|機場)",
+        combined,
+        re.I
+    ))
 
 
 
@@ -1475,6 +1475,68 @@ def parse_people_extra(text):
         return f"+{m.group(2)}"
 
     return ""
+
+
+
+NON_AIRPORT_PRICING = {
+    "people_base": 4,
+    "extra_per_person": 100,
+    "suv": 100,
+    "7座": 300,
+    "9座": 500,
+}
+
+
+def calculate_non_airport_surcharges(people, vehicle, note):
+    result = {
+        "people_extra": 0,
+        "vehicle_extra": 0,
+        "suv_extra": 0,
+    }
+
+    if vehicle in ("7座", "9座"):
+        result["vehicle_extra"] = NON_AIRPORT_PRICING[vehicle]
+    else:
+        try:
+            n = int(people or 0)
+        except Exception:
+            n = 0
+        if n > NON_AIRPORT_PRICING["people_base"]:
+            result["people_extra"] = (
+                (n - NON_AIRPORT_PRICING["people_base"])
+                * NON_AIRPORT_PRICING["extra_per_person"]
+            )
+
+    if note and "指定休旅車" in note:
+        result["suv_extra"] = NON_AIRPORT_PRICING["suv"]
+
+    return result
+
+
+def _display_note_with_surcharge(note, airport, surcharges):
+    if not note:
+        return ""
+    if airport:
+        return note
+
+    suv_extra = (surcharges or {}).get("suv_extra", 0)
+    if suv_extra and "指定休旅車" in note:
+        return re.sub(
+            r"✅指定休旅車(?!\s*\+\d+)",
+            f"✅指定休旅車 +{suv_extra}",
+            note
+        )
+    return note
+
+
+def _display_vehicle_with_surcharge(vehicle, airport, surcharges):
+    if not vehicle:
+        return ""
+    if airport:
+        return vehicle
+
+    extra = (surcharges or {}).get("vehicle_extra", 0)
+    return f"{vehicle}+{extra}" if extra else vehicle
 
 
 def parse_booking_data(text):
@@ -1515,6 +1577,19 @@ def parse_booking_data(text):
         data["dropoffs"]
     )
 
+    if data["airport"]:
+        data["surcharges"] = {
+            "people_extra": 0,
+            "vehicle_extra": 0,
+            "suv_extra": 0,
+        }
+    else:
+        data["surcharges"] = calculate_non_airport_surcharges(
+            data["people"],
+            data["vehicle"],
+            data["note"],
+        )
+
     return data
 
 
@@ -1547,8 +1622,13 @@ def format_booking_data(data):
             default_label = "下車地點：" if i == 0 else "🔽"
             output.append(_format_address_with_label(label, dropoff, default_label))
 
-    if data["vehicle"]:
-        output.append(data["vehicle"])
+    vehicle_text = _display_vehicle_with_surcharge(
+        data["vehicle"],
+        data["airport"],
+        data.get("surcharges") or {},
+    )
+    if vehicle_text:
+        output.append(vehicle_text)
 
     info = []
 
@@ -1560,12 +1640,18 @@ def format_booking_data(data):
     else:
         if data["people"] > 4:
             people_text = f"{data['people']}人"
-            if data["people_extra"]:
-                people_text += f" {data['people_extra']}"
+            people_extra = (data.get("surcharges") or {}).get("people_extra", 0)
+            if people_extra:
+                people_text += f" +{people_extra}"
             info.append(people_text)
 
-    if data["note"]:
-        info.append(data["note"])
+    note_text = _display_note_with_surcharge(
+        data["note"],
+        data["airport"],
+        data.get("surcharges") or {},
+    )
+    if note_text:
+        info.append(note_text)
 
     if info:
         output.append("｜".join(info))
@@ -1612,8 +1698,13 @@ def build_reply_texts(text):
     if data["booking_type"]:
         second.append(data["booking_type"])
     second.append(pickup_display)
-    if data["vehicle"]:
-        second.append(data["vehicle"])
+    vehicle_text = _display_vehicle_with_surcharge(
+        data["vehicle"],
+        data["airport"],
+        data.get("surcharges") or {},
+    )
+    if vehicle_text:
+        second.append(vehicle_text)
     if data["note"]:
         second.append(data["note"])
     replies.append("\n".join(second))
@@ -1628,8 +1719,13 @@ def build_reply_texts(text):
             first_line += f" {data['booking_type']}"
 
         fourth = [first_line, pickup_display]
-        if data["vehicle"]:
-            fourth.append(data["vehicle"])
+        vehicle_text = _display_vehicle_with_surcharge(
+            data["vehicle"],
+            data["airport"],
+            data.get("surcharges") or {},
+        )
+        if vehicle_text:
+            fourth.append(vehicle_text)
         if data["note"]:
             fourth.append(data["note"])
         replies.append("\n".join(fourth))
@@ -1670,6 +1766,7 @@ def _shadow_rule_snapshot(data):
         "pickup_labels": list(data.get("pickup_labels") or []),
         "dropoff_labels": list(data.get("dropoff_labels") or []),
         "people": int(data.get("people") or 0),
+        "surcharges": dict(data.get("surcharges") or {}),
         "luggage": data.get("luggage") or "",
         "vehicle": data.get("vehicle") or "",
         "note": data.get("note") or "",
@@ -1766,6 +1863,10 @@ airport, rule_result_ok, differences, reason。
 重要規則：
 - 「現在/即時」時間可留空。
 - 七座/7座是車型，不是七個人。
+- 新加價只套一般非機場單；機場單維持原本。
+- 一般非機場單：5人+100、6人+200，以此類推。
+- 一般非機場單：7座+300、9座+500；指定 7座或9座後，人數不再加價。
+- 一般非機場單：指定休旅車 +100。
 - 裸四碼 2300 優先當 23:00，除非有明確金額提示。
 - 固定提醒文字不要當備註。
 - 上車顯示固定為「⬆️」，AI 只判斷地址內容。
