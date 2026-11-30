@@ -26,7 +26,7 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip()
 line_bot_api = LineBotApi(LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
-BOT_VERSION = "v4.0.2-shadow"
+BOT_VERSION = "v4.1.0-shadow"
 GROUP_ID = "C68622c8e7215bffc165b1f657c148b4e"
 
 
@@ -134,6 +134,10 @@ PICKUP_LABELS = (
     "第一個上車點", "第二個上車點", "第三個上車點",
     "上🚘",
     "第二上車", "第三上車",
+    "⬆️上車地址", "⬆上車地址",
+    "⬆️上車地點", "⬆上車地點",
+    "⬆️上車地", "⬆上車地",
+    "⬆️上車", "⬆上車",
     "⬆️上車點", "⬆上車點", "上車點",
     "上車地址", "上車地點", "上車地", "上車",
     "⬆️位置", "⬆位置", "出發地", "出發", "起點", "起",
@@ -145,6 +149,10 @@ DROPOFF_LABELS = (
     "第一下車地址", "第二下車地址", "第三下車地址",
     "第一下車", "第二下車", "第三下車",
     "下🚘",
+    "⬇️下車地址", "⬇下車地址",
+    "⬇️下車地點", "⬇下車地點",
+    "⬇️下車地", "⬇下車地",
+    "⬇️下車", "⬇下車",
     "⬇️下車點", "⬇下車點", "下車點",
     "下車地址", "下車地點", "下車地", "下車",
     "到達", "終點", "目的地", "目地", "目的●", "目的",
@@ -170,6 +178,23 @@ def normalize_text(text):
             .replace("：", ":")
             .replace("；", ":")
             .replace("／", "/")
+    )
+
+    # 模板常在每個欄位前加 ✖️ / ❌ / ⌚️ 等裝飾。
+    # 只在後面確定是訂單欄位時移除，避免影響一般文字。
+    field_after_icon = (
+        r"(?:叫車日期|日期|時間|上車時間|預約|"
+        r"上車地址|上車地點|上車地|上車|"
+        r"下車地址|下車地點|下車地|下車|"
+        r"人數|乘坐人數|乘車人數|乘客人數|"
+        r"手機|手機號碼|電話|TEL|連絡電話|聯絡電話|"
+        r"行李數量|行李數|行李箱|行李|"
+        r"備註|備注|其他備註|其他備注|車款|姓名|名字)"
+    )
+    t = re.sub(
+        rf"(?m)^\s*(?:✖️?|❌|⌚️?|☑️?|☒|⭕️?|🔸|🔹|▪️?|▫️?)\s*(?={field_after_icon}\s*:)",
+        "",
+        t
     )
 
     t = re.sub(
@@ -334,11 +359,19 @@ def reorder_reversed_address(addr):
 
 
 def clean_address(addr):
+    """
+    v4.1 地址統一規則：
+    1. 上下車共用同一套地址清理。
+    2. 移除台北市/臺北市、新北市、桃園市；其他縣市保留。
+    3. 移除最前方 3~6 碼郵遞區號。
+    4. 保留區/鄉/鎮/市等行政區，但移除其後的里、鄰。
+    5. 保留既有的安全行政區補「區」功能。
+    """
     s = reorder_reversed_address(addr.strip())
     s = re.sub(r"^[：:；●\s]+", "", s)
     landmark_prefix = ""
 
-    # 多點編號；但「2號」不能被當成編號 2 + 號
+    # 多點編號；「2號」不能被當成編號 2 + 號
     s = re.sub(
         r"^(?:\(加?\d+\)|（加?\d+）|[①②③④⑤⑥⑦⑧⑨⑩]|\d+[.、]|"
         r"[1-9](?=[\u4e00-\u9fff])(?!號))\s*",
@@ -346,23 +379,37 @@ def clean_address(addr):
         s
     )
 
-    # 前面若是地標名稱，後面才接正式地址，保留地標
-    m = re.search(r"(台灣|臺灣|台北市|臺北市|新北市|桃園市)", s)
+    # 前面若是英文地標名稱，後面才接正式地址，保留地標
+    m = re.search(
+        r"(台灣|臺灣|台北市|臺北市|新北市|桃園市|"
+        r"基隆市|新竹市|新竹縣|苗栗縣|台中市|臺中市|彰化縣|"
+        r"南投縣|雲林縣|嘉義市|嘉義縣|台南市|臺南市|"
+        r"高雄市|屏東縣|宜蘭縣|花蓮縣|台東縣|臺東縣)",
+        s
+    )
     if m and m.start() > 0:
         prefix = s[:m.start()].strip()
-        if re.fullmatch(r"[\d骯髒亂碼\s]{1,8}", prefix) or re.fullmatch(r"\d{3,6}", prefix):
+        if re.fullmatch(r"[\d\s]{1,8}", prefix) or re.fullmatch(r"\d{3,6}", prefix):
             s = s[m.start():]
         elif re.search(r"[A-Za-z]", prefix):
             landmark_prefix = re.sub(r"\s+", " ", prefix).strip()
             s = s[m.start():]
 
-    # 郵遞區號
+    # 郵遞區號：必須先刪，避免 108臺北市... 留下 108
     s = re.sub(r"^\d{3,6}(?=[\u4e00-\u9fff])", "", s)
 
-    # 國名 / 縣市
+    # 國名
     s = re.sub(r"^(?:台灣|臺灣)", "", s)
+
+    # 只刪使用者指定的三個直轄市
     s = re.sub(r"^(?:台北市|臺北市|新北市|桃園市|北市)", "", s)
-    s = re.sub(r"^(?:台北|臺北|新北)(?=[\u4e00-\u9fff]{1,4}區)", "", s)
+
+    # 裸「台北 / 臺北 / 新北 / 桃園」只有在後面確定接行政區時才移除
+    s = re.sub(
+        r"^(?:台北|臺北|新北)(?=[\u4e00-\u9fff]{1,4}(?:區|鄉|鎮|市))",
+        "",
+        s
+    )
 
     known_districts = (
         "中山|松山|大同|萬華|信義|內湖|南港|士林|北投|文山|中正|大安|"
@@ -371,15 +418,10 @@ def clean_address(addr):
         "蘆竹|大溪|楊梅|龍潭|大園|觀音|新屋|桃園"
     )
 
-    # 桃園中壢區 -> 中壢區；但桃園區本身保留
-    s = re.sub(
-        rf"^桃園(?=(?:(?:{known_districts})區))",
-        "",
-        s
-    )
+    # 桃園中壢區 -> 中壢區；桃園區本身保留
+    s = re.sub(rf"^桃園(?=(?:(?:{known_districts})區))", "", s)
 
-    # 雙行政區衝突：桃園區龍潭區 -> 龍潭區
-    # 若來源真的連續寫兩個「XX區」，以後面的行政區為準。
+    # 連續兩個行政區時保留後者：桃園區龍潭區 -> 龍潭區
     m = re.match(
         rf"^(?P<first>(?:{known_districts})區)(?P<second>(?:{known_districts})區)(?P<rest>.*)$",
         s
@@ -387,12 +429,24 @@ def clean_address(addr):
     if m:
         s = m.group("second") + m.group("rest")
 
-    # 市新莊區 -> 新莊區
+    # 「市新莊區」之類殘字
     s = re.sub(rf"^市(?=(?:{known_districts})區)", "", s)
 
-    # 行政區後「XX里 + XX鄰」一起移除
-    s = re.sub(r"(?<=[區鄉鎮市])[\u4e00-\u9fff]{1,8}里(?:\d{1,3}鄰)?", "", s)
-    # 若鄰仍殘留也移除
+    # 行政區/鄉/鎮/市後面的「XX里 + XX鄰」移除
+    s = re.sub(
+        r"(?<=[區鄉鎮市])[\u4e00-\u9fff]{1,8}里(?:\d{1,3}鄰)?",
+        "",
+        s
+    )
+    # 獨立殘留鄰
+    s = re.sub(r"(?<=[區鄉鎮市])\d{1,3}鄰", "", s)
+
+    # 若地址中間出現「XX里15鄰」也移除，但不碰路街名稱
+    s = re.sub(
+        r"(?<=[區鄉鎮市])[\u4e00-\u9fff]{1,8}里",
+        "",
+        s
+    )
     s = re.sub(r"(?<=[區鄉鎮市])\d{1,3}鄰", "", s)
 
     # 航廈
@@ -418,7 +472,7 @@ def clean_address(addr):
     for d in sorted(districts, key=len, reverse=True):
         if s.startswith(d) and not s.startswith(d + "區"):
             tail = s[len(d):]
-            # 中山北路 / 中山南路 / 中正路等是路名，不補區
+            # 中山北路 / 中正路等是路名，不補區
             if (
                 tail
                 and not re.match(
@@ -1119,67 +1173,74 @@ def parse_notes(text):
     return "".join(unique)
 
 
+def _dropoff_display_labels():
+    # 「下」單字不放進來：單獨一行的 下 只當結構分隔。
+    return tuple(
+        x for x in sorted(DROPOFF_LABELS, key=len, reverse=True)
+        if x != "下"
+    )
+
+
+def _find_raw_dropoff_prefixes(raw_line):
+    """
+    從單一原始行找出所有下車顯示前綴。
+    可處理：
+      ✖️下車：...
+      ⬇️下車地：...
+      下車地址：...
+      ⬆️上車...目地:先到...再到...
+    """
+    s = raw_line.strip()
+    if not s:
+        return []
+
+    found = []
+
+    # 「下：地址 / 下:地址」要保留；但單獨一行「下」仍只當分隔。
+    m_single = re.match(
+        r"^(?P<prefix>[^A-Za-z0-9\u4e00-\u9fff]*下\s*[:：；●])\s*(?P<address>.+)$",
+        s
+    )
+    if m_single and m_single.group("address").strip():
+        found.append(m_single.group("prefix").strip())
+
+    labels = _dropoff_display_labels()
+    pattern = "|".join(re.escape(x) for x in labels)
+
+    for m in re.finditer(pattern, s):
+        label = m.group(0)
+        start_pos = m.start()
+        end_pos = m.end()
+
+        # 若標籤前面只有 emoji/符號，這些符號也屬於客人的前綴。
+        before = s[:start_pos]
+        prefix_start = start_pos
+        if before and not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", before):
+            prefix_start = 0
+
+        # 保留原本的 : / ： / ； / ●
+        punct = re.match(r"\s*[:：；●]?\s*", s[end_pos:])
+        if punct:
+            end_pos += punct.end()
+
+        prefix = s[prefix_start:end_pos].strip()
+        if prefix and prefix not in found:
+            found.append(prefix)
+
+    return found
+
+
 def parse_address_display_labels(text):
     """
-    擷取客人原本使用的上下車標籤，只影響顯示、不影響地址解析。
-
-    裸「上 / 下」若只是獨立分隔行，維持原本預設顯示；
-    但「上：xxx / 下：xxx」會保留「上：/下：」。
+    v4.1：
+    - 上車固定 ⬆️
+    - 下車保留客人真正打在地址前的標籤/符號
+    - 單獨一行「下」只當分隔，沒有同列前綴時使用預設下車顯示
     """
-    source = normalize_text(text)
-    detected = []
-
-    pickup_labels = sorted(PICKUP_LABELS, key=len, reverse=True)
-    dropoff_labels = sorted(DROPOFF_LABELS, key=len, reverse=True)
-
-    for line in [x.strip() for x in source.splitlines() if x.strip()]:
-        found = None
-
-        for label in pickup_labels:
-            if not line.startswith(label):
-                continue
-            # 裸「上」只有在同一行有冒號時才視為顯示標籤；
-            # 單獨一行「上」仍只是結構分隔。
-            if label == "上" and not line.startswith("上:"):
-                continue
-            found = ("pickup", label)
-            break
-
-        if found is None:
-            for label in dropoff_labels:
-                if not line.startswith(label):
-                    continue
-                if label == "下" and not line.startswith("下:"):
-                    continue
-                found = ("dropoff", label)
-                break
-
-        if found is not None:
-            detected.append(found)
-
-    # 從原始文字中把客人使用的冒號型態抓回來（：或 :）。
-    raw = text
-    cursor = 0
-    pickups = []
     dropoffs = []
-
-    for mode, label in detected:
-        pos = raw.find(label, cursor)
-        display = label
-
-        if pos >= 0:
-            after = pos + len(label)
-            m = re.match(r"\s*([:：])?", raw[after:])
-            if m and m.group(1):
-                display += m.group(1)
-            cursor = after + (m.end() if m else 0)
-
-        if mode == "pickup":
-            pickups.append(display)
-        else:
-            dropoffs.append(display)
-
-    return pickups, dropoffs
+    for raw_line in text.splitlines():
+        dropoffs.extend(_find_raw_dropoff_prefixes(raw_line))
+    return [], dropoffs
 
 
 def _format_address_with_label(label, address, default_label):
@@ -1476,7 +1537,7 @@ def format_booking_data(data):
 
     dropoff_labels = data.get("dropoff_labels") or []
 
-    # 上車固定使用舊版顯示：⬆️
+    # 上車固定顯示：一律 ⬆️
     for pickup in data["pickups"]:
         output.append(f"⬆️{pickup}")
 
@@ -1707,6 +1768,9 @@ airport, rule_result_ok, differences, reason。
 - 七座/7座是車型，不是七個人。
 - 裸四碼 2300 優先當 23:00，除非有明確金額提示。
 - 固定提醒文字不要當備註。
+- 上車顯示固定為「⬆️」，AI 只判斷地址內容。
+- 下車顯示前綴沿用客人原文，AI 不得自行改寫前綴。
+- 地址清理：台北市/臺北市、新北市、桃園市刪除；其他縣市保留；郵遞區號、里、鄰刪除。
 - 地址不可自行補不存在的行政區。
 - differences 只列與 rule_result 不同的欄位。
 - confidence 使用 0 到 1。"""
